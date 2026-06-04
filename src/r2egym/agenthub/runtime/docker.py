@@ -38,13 +38,23 @@ from r2egym.agenthub.utils.utils import get_logger
 from r2egym.commit_models.diff_classes import ParsedCommit
 from r2egym.swesmith.utils import get_test_command
 
+try:
+    from k8s_agent_sandbox import SandboxClient
+except ImportError:
+    SandboxClient = None
 from kubernetes import client, config, watch
+from jinja2 import Environment, FileSystemLoader
+import yaml
 
 # For Kubernetes exec.
 from kubernetes.stream import stream
 
 DEFAULT_NAMESPACE = "default"
 DOCKER_PATH = "/root/.venv/bin:/root/.local/bin:/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+GROUP = "extensions.agents.x-k8s.io"
+VERSION = "v1alpha1"
+PLURAL = "sandboxtemplates"
 
 from swebench.harness.constants import (
     APPLY_PATCH_FAIL,
@@ -93,10 +103,13 @@ class DockerRuntime(ExecutionEnvironment):
     ):
         # check if ds is provided (required for all dockers moving forward)
         assert ds, f"Dataset not provided for docker image: {docker_image}"
-        assert backend in ["docker", "kubernetes"], f"Invalid backend: {backend}"
+        assert backend in ["docker", "kubernetes",
+                           "kubernetes-sandbox"], f"Invalid backend: {backend}"
         # swebench specific setup
         self.ds = ds
         self.backend = backend
+        self.custom_api = None
+        self.sb_client = None
         ds_image = None
         if "docker_image" in self.ds:
             ds_image = self.ds["docker_image"]
@@ -136,6 +149,8 @@ class DockerRuntime(ExecutionEnvironment):
                 logger_name = "DockerRuntime"
             elif self.backend == "kubernetes":
                 logger_name = "KubernetesRuntime"
+            elif self.backend == "kubernetes-sandbox":
+                logger_name = "K8sSandboxRuntime"
             else:
                 raise ValueError(f"Invalid backend: {self.backend}")
             self.logger = get_logger(logger_name)  # Pass the module name for clarity
@@ -144,7 +159,7 @@ class DockerRuntime(ExecutionEnvironment):
 
         if self.backend == "docker":
             self.client = docker.from_env(timeout=120)
-        elif self.backend == "kubernetes":
+        elif self.backend in ["kubernetes", "kubernetes-sandbox"]:
             # Try in-cluster config first, fallback to kubeconfig
             try:
                 config.load_incluster_config()
@@ -164,7 +179,7 @@ class DockerRuntime(ExecutionEnvironment):
 
         # Initialize the environment
         self.setup_env()
-        if self.backend == "kubernetes":
+        if self.backend in ["kubernetes", "kubernetes-sandbox"]:
             self.logger.info("Kubernetes environment initialized")
         else:
             self.logger.info("Docker environment initialized")
@@ -375,6 +390,8 @@ class DockerRuntime(ExecutionEnvironment):
                 self._start_kubernetes_pod(
                     docker_image, command, ctr_name, **docker_kwargs
                 )
+            elif self.backend == "kubernetes-sandbox":
+                self._start_kubernetes_sandbox()
         except Exception as e:
             print("Container start error:", repr(e))
             self.stop_container()
@@ -452,6 +469,8 @@ class DockerRuntime(ExecutionEnvironment):
                     self.container.remove()
                 elif self.backend == "kubernetes":
                     self._stop_kubernetes_pod()
+                elif self.backend == "kubernetes-sandbox":
+                    self._stop_kubernetes_sandbox()
         except Exception as e:
             print("Container stop/delete error:", repr(e))
     
@@ -705,7 +724,7 @@ class DockerRuntime(ExecutionEnvironment):
         exec_code = code
         exec_workdir = self.repo_path if workdir is None else workdir
 
-        if self.backend == "kubernetes":
+        if self.backend == "kubernetes" or self.backend == "kubernetes-sandbox":
             return self._run_kubernetes(exec_code, timeout, args, workdir=exec_workdir)
 
         command = f"timeout {timeout} {exec_code} {args}"
@@ -1143,3 +1162,176 @@ class DockerRuntime(ExecutionEnvironment):
         # output, error_code = self.run(f"git checkout {self.current_branch}")
 
         return output, error_code
+
+    def _start_kubernetes_sandbox(self):
+        """
+        Uses the SandboxClient to create a claim and wait for the pod to be ready.
+        It then extracts the pod name for standard interaction, bypassing the client's
+        HTTP-based run/write methods.
+        """
+        if SandboxClient is None:
+            raise RuntimeError(
+                "k8s_agent_sandbox is not installed/available. "
+                "Cannot use kubernetes-sandbox backend."
+            )
+        self.custom_api = client.CustomObjectsApi()
+
+        # Ensure the SandboxTemplate exists for the given image
+        self.template_name = self._get_sandbox_template_name(self.docker_image)
+        self._ensure_sandbox_template_exists()
+
+        # Use SandboxClient to handle the lifecycle: create claim and wait for readiness.
+        self.logger.info(
+            f"Using SandboxClient to provision sandbox from template '{self.template_name}'...")
+        sb_client = SandboxClient(
+            template_name=self.template_name,
+            namespace=DEFAULT_NAMESPACE,
+            sandbox_ready_timeout=600,
+            # Skip Gateway or Tunnel since we will use standard kubectl exec.
+            api_url="http://localhost"
+        )
+
+        try:
+            # This will block until sandbox is created or we hit sandbox ready timeout
+            sb_client.__enter__()
+        except TimeoutError as e:
+            self.logger.error(
+                f"Sandbox failed to become ready within the {sb_client.sandbox_ready_timeout}s timeout.")
+            # The SandboxClient automatically cleans up the SandboxClaim on timeout.
+            # We re-raise a RuntimeError to notify the calling code that setup failed.
+            raise RuntimeError(
+                "Failed to initialize sandbox environment due to a startup timeout.") from e
+
+        # If successful, store the client and extract the pod name.
+        self.sb_client = sb_client
+
+        self.container_name = self.sb_client.pod_name
+
+        if not self.container_name:
+            raise RuntimeError(
+                "SandboxClient successfully started but did not yield a pod name.")
+
+        self.container = self.client.read_namespaced_pod(
+            name=self.container_name, namespace=DEFAULT_NAMESPACE)
+        self.logger.info(
+            f"Sandbox ready. Acquired Pod '{self.container_name}' for standard interaction.")
+
+    def _stop_kubernetes_sandbox(self):
+        """Uses the SandboxClient to gracefully tear down the environment."""
+        if self.sb_client:
+            self.logger.info(
+                f"Cleaning up sandbox resources for Pod '{self.container_name}'...")
+            self.sb_client.__exit__(None, None, None)
+            self.sb_client = None
+
+    @staticmethod
+    def _get_sandbox_template_name(image_name: str) -> str:
+        """Generates a unique, DNS-compliant name for a template from a Docker image."""
+        img_hash = hashlib.md5(image_name.encode()).hexdigest()[:12]
+        return f"r2e-img-{img_hash}"
+
+    def _ensure_sandbox_template_exists(self):
+        """
+        Ensures a template exists, creating it from the verified Jinja2 template
+        and passing in runtime parameters including pod labels.
+        """
+
+        try:
+            # Check if template already exists (logic is the same)
+            self.custom_api.get_namespaced_custom_object(
+                group=GROUP,
+                version=VERSION,
+                namespace=DEFAULT_NAMESPACE,
+                plural=PLURAL,
+                name=self.template_name
+            )
+            self.logger.info(
+                f"SandboxTemplate '{self.template_name}' already exists.")
+            return
+        except client.ApiException as e:
+            if e.status != 404:
+                raise e
+
+        self.logger.info(
+            f"Creating dynamic SandboxTemplate '{self.template_name}'...")
+
+        env_vars = {"PATH": DOCKER_PATH, **
+                    self.docker_kwargs.get("environment", {})}
+        env_spec = [{"name": k, "value": str(v)} for k, v in env_vars.items()]
+
+        # Parameters to pass to the template.
+        runtime_params = {
+            "template_name": self.template_name,
+            "image_name": self.docker_image,
+            "command": ["/bin/sh", "-c"],
+            "args": [self.command] if isinstance(self.command, str) else self.command,
+            "env": env_spec,
+            "nodeSelector_key": os.getenv("NODE_SELECTOR_KEY", "karpenter.sh/nodepool"),
+            "nodeSelector_val": os.getenv("NODE_SELECTOR_VAL", "bigcpu-standby")
+        }
+
+        # Load and render the sandbox template
+        runtime_dir = os.path.dirname(os.path.abspath(__file__))
+        template_dir = os.path.join(runtime_dir, 'templates')
+        j2_env = Environment(loader=FileSystemLoader(
+            template_dir), trim_blocks=True)
+        template = j2_env.get_template('sandbox_template.yaml.j2')
+
+        rendered_yaml = template.render(runtime_params)
+
+        try:
+            manifest = yaml.safe_load(rendered_yaml)
+        except yaml.YAMLError as exc:
+            print(
+                "!!! YAML parsing failed. Review the debug output to find the syntax error. !!!")
+            print("\n" + "="*20 + " BEGIN DEBUG: Rendered YAML " + "="*20)
+            print(rendered_yaml)
+            print("="*20 + "  END DEBUG: Rendered YAML  " + "="*20 + "\n")
+            # Re-raise the exception to stop execution, as we can't proceed.
+            raise exc
+
+        # Create the SandboxTemplate
+        self.custom_api.create_namespaced_custom_object(
+            group=GROUP,
+            version=VERSION,
+            namespace=DEFAULT_NAMESPACE,
+            plural=PLURAL,
+            body=manifest
+        )
+
+    def delete_template(self):
+        """
+        Deletes the SandboxTemplate associated with this runtime's image.
+        WARNING: This removes the template for ALL pods using this image.
+        Only call this when you are sure no other agents need to create
+        new sandboxes from this image.
+        """
+        template_name = self._get_sandbox_template_name(self.docker_image)
+
+        if self.backend != "kubernetes-sandbox":
+            return
+
+        # Ensure we have an API client (in case this is called without start_container)
+        if self.custom_api is None:
+            self.custom_api = client.CustomObjectsApi()
+
+        self.logger.info(
+            f"Attempting to delete SandboxTemplate: {template_name}")
+        try:
+            self.custom_api.delete_namespaced_custom_object(
+                group=GROUP,
+                version=VERSION,
+                namespace=DEFAULT_NAMESPACE,
+                plural=PLURAL,
+                name=template_name,
+                body=client.V1DeleteOptions(grace_period_seconds=0)
+            )
+            self.logger.info(
+                f"Successfully deleted SandboxTemplate: {template_name}")
+        except client.ApiException as e:
+            if e.status == 404:
+                self.logger.warning(
+                    f"SandboxTemplate '{template_name}' not found (already deleted).")
+            else:
+                self.logger.error(f"Failed to delete SandboxTemplate: {e}")
+                raise e
